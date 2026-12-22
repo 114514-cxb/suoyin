@@ -12,11 +12,17 @@ The original file is never modified unless the caller explicitly points the
 output at a different path and then replaces it.  Word text lives in several
 parts of a .docx package, so this tool edits the relevant XML parts directly
 instead of using python-docx's body-only API.
+
+Requires Python 3.10+ and uses only the standard library, so the same script
+works in Codex, WorkBuddy, 豆包, DSH, and other Agent Skills hosts that can run
+Python.  Original XML namespace prefixes are preserved because Word's
+mc:Ignorable attribute refers to them by name.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -24,19 +30,12 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
-
-try:
-    from lxml import etree
-except ImportError:  # pragma: no cover - only hit on an unusual runtime
-    sys.stderr.write(
-        "error: this script needs lxml. Use the Python runtime returned by "
-        "load_workspace_dependencies or install lxml.\n"
-    )
-    raise SystemExit(2)
+from xml.sax.saxutils import quoteattr
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -63,11 +62,79 @@ def mtag(name: str) -> str:
     return f"{{{M_NS}}}{name}"
 
 
-def local_name(element: etree._Element) -> str:
+def local_name(element: ET.Element) -> str:
     tag = element.tag
     if not isinstance(tag, str):
         return ""
     return tag.rsplit("}", 1)[-1]
+
+
+def parse_xml(data: bytes) -> tuple[ET.Element, dict[str, str]]:
+    """Parse an XML part and remember its original namespace prefixes."""
+    ns_map: dict[str, str] = {}
+    root: ET.Element | None = None
+    try:
+        for event, elem in ET.iterparse(
+            io.BytesIO(data), events=("start-ns", "start")
+        ):
+            if event == "start-ns":
+                prefix, uri = elem
+                ns_map.setdefault(prefix, uri)
+            elif event == "start" and root is None:
+                root = elem
+    except ET.ParseError as exc:
+        raise ValueError(f"invalid XML part: {exc}") from exc
+    if root is None:
+        raise ValueError("empty XML part")
+    return root, ns_map
+
+
+def serialize_xml(root: ET.Element, ns_map: dict[str, str]) -> bytes:
+    """Serialize while keeping the original prefix declarations on the root.
+
+    Word's mc:Ignorable attribute references namespace prefixes by name.  The
+    standard library drops declarations that are not used by an element or
+    attribute name, so those declarations are injected back explicitly.
+    """
+    for prefix, uri in ns_map.items():
+        if prefix.lower() in ("xml", "xmlns"):
+            continue
+        try:
+            ET.register_namespace(prefix, uri)
+        except ValueError:
+            pass
+
+    body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
+    match = re.search(br"<[^>]+>", body)
+    if match:
+        root_tag = match.group(0)
+        declared = {
+            (item.group(1) or b"").decode("ascii", "ignore")
+            for item in re.finditer(
+                br"xmlns(?::([A-Za-z_][A-Za-z0-9_.-]*))?=", root_tag
+            )
+        }
+        additions: list[str] = []
+        for prefix, uri in ns_map.items():
+            if prefix.lower() in ("xml", "xmlns") or prefix in declared:
+                continue
+            if prefix:
+                additions.append(f" xmlns:{prefix}={quoteattr(uri)}")
+            else:
+                additions.append(f" xmlns={quoteattr(uri)}")
+        if additions:
+            insert_at = match.end() - (2 if root_tag.endswith(b"/>") else 1)
+            rebuilt = (
+                root_tag[:insert_at]
+                + "".join(additions).encode("utf-8")
+                + root_tag[insert_at:]
+            )
+            body = body[: match.start()] + rebuilt + body[match.end() :]
+
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        + body
+    )
 
 
 # OOXML child order.  Word can be strict about this order, so newly created
@@ -207,7 +274,7 @@ class StyleRecord:
     fonts: tuple[str, ...]
 
 
-def insert_ordered(parent: etree._Element, child: etree._Element, order: list[str]) -> etree._Element:
+def insert_ordered(parent: ET.Element, child: ET.Element, order: list[str]) -> ET.Element:
     """Insert ``child`` before the first known child that should follow it."""
     rank = {name: index for index, name in enumerate(order)}
     child_rank = rank.get(local_name(child), len(order))
@@ -219,15 +286,15 @@ def insert_ordered(parent: etree._Element, child: etree._Element, order: list[st
     return child
 
 
-def ensure_child(parent: etree._Element, tag: str, order: list[str]) -> etree._Element:
+def ensure_child(parent: ET.Element, tag: str, order: list[str]) -> ET.Element:
     child = parent.find(tag)
     if child is None:
-        child = etree.Element(tag)
+        child = ET.Element(tag)
         insert_ordered(parent, child, order)
     return child
 
 
-def extract_fonts(rpr: etree._Element | None) -> tuple[str, ...]:
+def extract_fonts(rpr: ET.Element | None) -> tuple[str, ...]:
     if rpr is None:
         return ()
     fonts_el = rpr.find(wtag("rFonts"))
@@ -253,7 +320,7 @@ def is_monospace_font(name: str) -> bool:
 class StyleBook:
     """The subset of word/styles.xml needed for code detection."""
 
-    def __init__(self, root: etree._Element | None = None):
+    def __init__(self, root: ET.Element | None = None):
         self._styles: dict[str, StyleRecord] = {}
         self.default_fonts: tuple[str, ...] = ()
         self.default_paragraph_style: str | None = None
@@ -261,7 +328,7 @@ class StyleBook:
         if root is not None:
             self._load(root)
 
-    def _load(self, root: etree._Element) -> None:
+    def _load(self, root: ET.Element) -> None:
         doc_defaults = root.find(wtag("docDefaults"))
         if doc_defaults is not None:
             rpr_default = doc_defaults.find(wtag("rPrDefault"))
@@ -413,16 +480,16 @@ def is_special_symbol(ch: str) -> bool:
 class Atom:
     kind: str  # char | break | object
     ch: str = ""
-    text_el: etree._Element | None = None
+    text_el: ET.Element | None = None
     protected: bool = False
     deleted: bool = False
 
 
-def own_runs(paragraph: etree._Element) -> list[etree._Element]:
+def own_runs(paragraph: ET.Element) -> list[ET.Element]:
     """Runs belonging directly to this paragraph, excluding nested text boxes."""
-    runs: list[etree._Element] = []
+    runs: list[ET.Element] = []
 
-    def walk(element: etree._Element) -> None:
+    def walk(element: ET.Element) -> None:
         for child in element:
             if child.tag == wtag("p"):
                 continue
@@ -435,11 +502,11 @@ def own_runs(paragraph: etree._Element) -> list[etree._Element]:
     return runs
 
 
-def direct_texts(run: etree._Element) -> list[etree._Element]:
+def direct_texts(run: ET.Element) -> list[ET.Element]:
     return [child for child in run if child.tag == wtag("t")]
 
 
-def paragraph_text(paragraph: etree._Element) -> str:
+def paragraph_text(paragraph: ET.Element) -> str:
     chunks: list[str] = []
     for run in own_runs(paragraph):
         for text_el in direct_texts(run):
@@ -448,7 +515,7 @@ def paragraph_text(paragraph: etree._Element) -> str:
     return "".join(chunks)
 
 
-def paragraph_style_id(paragraph: etree._Element, book: StyleBook) -> str | None:
+def paragraph_style_id(paragraph: ET.Element, book: StyleBook) -> str | None:
     ppr = paragraph.find(wtag("pPr"))
     if ppr is not None:
         style_el = ppr.find(wtag("pStyle"))
@@ -459,7 +526,7 @@ def paragraph_style_id(paragraph: etree._Element, book: StyleBook) -> str | None
     return book.default_paragraph_style
 
 
-def run_style_id(run: etree._Element) -> str | None:
+def run_style_id(run: ET.Element) -> str | None:
     rpr = run.find(wtag("rPr"))
     if rpr is not None:
         style_el = rpr.find(wtag("rStyle"))
@@ -468,7 +535,7 @@ def run_style_id(run: etree._Element) -> str | None:
     return None
 
 
-def run_is_code(run: etree._Element, paragraph_style: str | None, book: StyleBook) -> bool:
+def run_is_code(run: ET.Element, paragraph_style: str | None, book: StyleBook) -> bool:
     rpr = run.find(wtag("rPr"))
     char_style: str | None = None
     if rpr is not None:
@@ -490,11 +557,11 @@ def run_is_code(run: etree._Element, paragraph_style: str | None, book: StyleBoo
 
 
 def detect_forced_code_paragraphs(
-    root: etree._Element, book: StyleBook
-) -> set[etree._Element]:
+    root: ET.Element, book: StyleBook
+) -> set[ET.Element]:
     """Paragraph ids treated as code as a whole."""
     paragraphs = list(root.iter(wtag("p")))
-    forced: set[etree._Element] = set()
+    forced: set[ET.Element] = set()
     texts: list[str] = []
 
     for paragraph in paragraphs:
@@ -630,7 +697,7 @@ def normalize_whitespace(atoms: list[Atom], stats: Stats) -> None:
         start = index + 1
 
 
-def paragraph_has_residual(paragraph: etree._Element) -> bool:
+def paragraph_has_residual(paragraph: ET.Element) -> bool:
     ppr = paragraph.find(wtag("pPr"))
     if ppr is not None and ppr.find(wtag("sectPr")) is not None:
         return True
@@ -642,8 +709,15 @@ def paragraph_has_residual(paragraph: etree._Element) -> bool:
     return False
 
 
-def can_remove_paragraph(paragraph: etree._Element) -> bool:
-    parent = paragraph.getparent()
+def build_parent_map(root: ET.Element) -> dict[ET.Element, ET.Element]:
+    return {child: parent for parent in root.iter() for child in parent}
+
+
+def can_remove_paragraph(
+    paragraph: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+) -> bool:
+    parent = parent_map.get(paragraph)
     if parent is None:
         return False
     return any(
@@ -666,9 +740,10 @@ def mark_removed_symbol(atoms: list[Atom], stats: Stats) -> bool:
 
 
 def clean_normal_paragraph(
-    paragraph: etree._Element,
+    paragraph: ET.Element,
     book: StyleBook,
     stats: Stats,
+    parent_map: dict[ET.Element, ET.Element],
 ) -> bool:
     """Clean a non-code paragraph.  Return True when the paragraph is removed."""
     pstyle = paragraph_style_id(paragraph, book)
@@ -720,7 +795,7 @@ def clean_normal_paragraph(
 
     # Rebuild each w:t from the characters that survived.  This lets cleanup
     # work across runs while retaining all original run/style containers.
-    all_texts: list[etree._Element] = []
+    all_texts: list[ET.Element] = []
     for run in own_runs(paragraph):
         all_texts.extend(direct_texts(run))
 
@@ -744,7 +819,7 @@ def clean_normal_paragraph(
             else:
                 text_el.attrib.pop(space_attr, None)
         else:
-            parent = text_el.getparent()
+            parent = parent_map.get(text_el)
             if parent is not None:
                 parent.remove(text_el)
 
@@ -760,10 +835,10 @@ def clean_normal_paragraph(
         return False
     if paragraph_has_residual(paragraph):
         return False
-    if not can_remove_paragraph(paragraph):
+    if not can_remove_paragraph(paragraph, parent_map):
         return False
 
-    parent = paragraph.getparent()
+    parent = parent_map.get(paragraph)
     if parent is not None:
         parent.remove(paragraph)
         stats.paragraphs_removed += 1
@@ -775,7 +850,7 @@ def clean_normal_paragraph(
 # Formatting helpers
 
 
-def apply_run_properties(rpr: etree._Element) -> None:
+def apply_run_properties(rpr: ET.Element) -> None:
     fonts = ensure_child(rpr, wtag("rFonts"), RPR_ORDER)
     for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
         fonts.attrib.pop(wtag(attr), None)
@@ -794,7 +869,7 @@ def apply_run_properties(rpr: etree._Element) -> None:
         rpr.remove(fit_text)
 
 
-def apply_paragraph_properties(ppr: etree._Element, with_mark_rpr: bool) -> None:
+def apply_paragraph_properties(ppr: ET.Element, with_mark_rpr: bool) -> None:
     for tag in ("autoSpaceDE", "autoSpaceDN", "snapToGrid"):
         element = ensure_child(ppr, wtag(tag), PPR_ORDER)
         element.set(wtag("val"), "0")
@@ -824,7 +899,7 @@ def apply_paragraph_properties(ppr: etree._Element, with_mark_rpr: bool) -> None
         apply_run_properties(mark_rpr)
 
 
-def apply_section_columns(section: etree._Element) -> None:
+def apply_section_columns(section: ET.Element) -> None:
     columns = ensure_child(section, wtag("cols"), SECTPR_ORDER)
     for col in columns.findall(wtag("col")):
         columns.remove(col)
@@ -832,18 +907,18 @@ def apply_section_columns(section: etree._Element) -> None:
     columns.set(wtag("equalWidth"), "1")
 
 
-def apply_drawing_run_properties(rpr: etree._Element) -> None:
+def apply_drawing_run_properties(rpr: ET.Element) -> None:
     rpr.set("sz", "500")  # DrawingML uses 1/100 pt: 500 = 5 pt
     for tag in ("latin", "ea", "cs"):
         face = ensure_child(rpr, atag(tag), A_RPR_ORDER)
         face.set("typeface", FONT_NAME)
 
 
-def format_story_root(root: etree._Element, is_document: bool, stats: Stats) -> None:
+def format_story_root(root: ET.Element, is_document: bool, stats: Stats) -> None:
     for run in root.iter(wtag("r")):
         rpr = run.find(wtag("rPr"))
         if rpr is None:
-            rpr = etree.Element(wtag("rPr"))
+            rpr = ET.Element(wtag("rPr"))
             run.insert(0, rpr)
         apply_run_properties(rpr)
         stats.runs_formatted += 1
@@ -851,7 +926,7 @@ def format_story_root(root: etree._Element, is_document: bool, stats: Stats) -> 
     for paragraph in root.iter(wtag("p")):
         ppr = paragraph.find(wtag("pPr"))
         if ppr is None:
-            ppr = etree.Element(wtag("pPr"))
+            ppr = ET.Element(wtag("pPr"))
             paragraph.insert(0, ppr)
         apply_paragraph_properties(ppr, with_mark_rpr=True)
         stats.paragraphs_formatted += 1
@@ -866,7 +941,7 @@ def format_story_root(root: etree._Element, is_document: bool, stats: Stats) -> 
     for math_run in root.iter(mtag("r")):
         rpr = math_run.find(wtag("rPr"))
         if rpr is None:
-            rpr = etree.Element(wtag("rPr"))
+            rpr = ET.Element(wtag("rPr"))
             math_rpr = math_run.find(mtag("rPr"))
             math_run.insert(1 if math_rpr is not None else 0, rpr)
         apply_run_properties(rpr)
@@ -877,22 +952,22 @@ def format_story_root(root: etree._Element, is_document: bool, stats: Stats) -> 
             apply_drawing_run_properties(rpr)
 
 
-def apply_styles_root(root: etree._Element) -> None:
+def apply_styles_root(root: ET.Element) -> None:
     doc_defaults = root.find(wtag("docDefaults"))
     if doc_defaults is None:
-        doc_defaults = etree.Element(wtag("docDefaults"))
+        doc_defaults = ET.Element(wtag("docDefaults"))
         root.insert(0, doc_defaults)
 
     rpr_default = ensure_child(doc_defaults, wtag("rPrDefault"), DOCDEFAULTS_ORDER)
     default_rpr = rpr_default.find(wtag("rPr"))
     if default_rpr is None:
-        default_rpr = etree.SubElement(rpr_default, wtag("rPr"))
+        default_rpr = ET.SubElement(rpr_default, wtag("rPr"))
     apply_run_properties(default_rpr)
 
     ppr_default = ensure_child(doc_defaults, wtag("pPrDefault"), DOCDEFAULTS_ORDER)
     default_ppr = ppr_default.find(wtag("pPr"))
     if default_ppr is None:
-        default_ppr = etree.SubElement(ppr_default, wtag("pPr"))
+        default_ppr = ET.SubElement(ppr_default, wtag("pPr"))
     apply_paragraph_properties(default_ppr, with_mark_rpr=False)
 
     for style in root.findall(wtag("style")):
@@ -921,39 +996,37 @@ def process_story(
     book: StyleBook,
     stats: Stats,
 ) -> bytes:
-    parser = etree.XMLParser(resolve_entities=False, recover=False)
-    root = etree.fromstring(data, parser=parser)
+    root, ns_map = parse_xml(data)
 
     if do_clean:
+        parent_map = build_parent_map(root)
         forced_code = detect_forced_code_paragraphs(root, book)
         for paragraph in list(root.iter(wtag("p"))):
             if paragraph in forced_code:
                 stats.code_paragraphs += 1
                 stats.code_runs += len(own_runs(paragraph))
             else:
-                clean_normal_paragraph(paragraph, book, stats)
+                clean_normal_paragraph(paragraph, book, stats, parent_map)
 
     format_story_root(root, is_document, stats)
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return serialize_xml(root, ns_map)
 
 
 def process_styles(data: bytes) -> bytes:
-    parser = etree.XMLParser(resolve_entities=False, recover=False)
-    root = etree.fromstring(data, parser=parser)
+    root, ns_map = parse_xml(data)
     apply_styles_root(root)
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return serialize_xml(root, ns_map)
 
 
 def process_drawing_part(data: bytes, stats: Stats) -> bytes:
-    parser = etree.XMLParser(resolve_entities=False, recover=False)
-    root = etree.fromstring(data, parser=parser)
+    root, ns_map = parse_xml(data)
     for tag in ("rPr", "defRPr", "endParaRPr"):
         for rpr in root.iter(atag(tag)):
             apply_drawing_run_properties(rpr)
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return serialize_xml(root, ns_map)
 
 
-def has_clean_marker(settings_root: etree._Element) -> bool:
+def has_clean_marker(settings_root: ET.Element) -> bool:
     for variable in settings_root.iter(wtag("docVar")):
         if (
             variable.get(wtag("name")) == CLEAN_MARKER_NAME
@@ -963,10 +1036,10 @@ def has_clean_marker(settings_root: etree._Element) -> bool:
     return False
 
 
-def mark_settings_cleaned(settings_root: etree._Element) -> None:
+def mark_settings_cleaned(settings_root: ET.Element) -> None:
     doc_vars = settings_root.find(wtag("docVars"))
     if doc_vars is None:
-        doc_vars = etree.Element(wtag("docVars"))
+        doc_vars = ET.Element(wtag("docVars"))
         for index, child in enumerate(settings_root):
             if local_name(child) in SETTINGS_AFTER_DOCVARS:
                 settings_root.insert(index, doc_vars)
@@ -978,7 +1051,7 @@ def mark_settings_cleaned(settings_root: etree._Element) -> None:
         if variable.get(wtag("name")) == CLEAN_MARKER_NAME:
             doc_vars.remove(variable)
 
-    variable = etree.SubElement(doc_vars, wtag("docVar"))
+    variable = ET.SubElement(doc_vars, wtag("docVar"))
     variable.set(wtag("name"), CLEAN_MARKER_NAME)
     variable.set(wtag("val"), CLEAN_MARKER_VALUE)
 
@@ -1021,10 +1094,10 @@ def process_docx(
                 raise ValueError("not a Word .docx package: word/document.xml is missing")
 
             settings_root = None
+            settings_ns: dict[str, str] = {}
             if "word/settings.xml" in names:
-                settings_root = etree.fromstring(
-                    zin.read("word/settings.xml"),
-                    parser=etree.XMLParser(resolve_entities=False, recover=False),
+                settings_root, settings_ns = parse_xml(
+                    zin.read("word/settings.xml")
                 )
 
             already_cleaned = (
@@ -1038,10 +1111,7 @@ def process_docx(
             styles_data = zin.read("word/styles.xml") if "word/styles.xml" in names else None
             style_root = None
             if styles_data is not None:
-                style_root = etree.fromstring(
-                    styles_data,
-                    parser=etree.XMLParser(resolve_entities=False, recover=False),
-                )
+                style_root, _ = parse_xml(styles_data)
             book = StyleBook(style_root)
 
             with zipfile.ZipFile(temporary_path, "w") as zout:
@@ -1051,12 +1121,7 @@ def process_docx(
 
                     if name == "word/settings.xml" and effective_clean and settings_root is not None:
                         mark_settings_cleaned(settings_root)
-                        data = etree.tostring(
-                            settings_root,
-                            xml_declaration=True,
-                            encoding="UTF-8",
-                            standalone=True,
-                        )
+                        data = serialize_xml(settings_root, settings_ns)
                     elif STYLE_PART_RE.match(name):
                         data = process_styles(data)
                     elif STORY_PART_RE.match(name):
@@ -1150,7 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
     except FileExistsError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 3
-    except (OSError, ValueError, zipfile.BadZipFile, etree.XMLSyntaxError) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 

@@ -1,12 +1,14 @@
 ---
 name: suoyin
 description: 缩印排版：把 Word 文档全文设为宋体 5 磅、字符缩放 100%、固定 9 磅行距、3 栏、段前段后 0、左对齐、无缩进，并清理代码之外的多余空格和装饰性特殊符号。用于用户要求“缩印”“缩印排版”、三栏小字压缩版面时。
-whenToUse: 用户提到“缩印”、要求把 Word 文档排成宋体 5 磅/固定 9 磅行距/3 栏，或者要求删除多余空格、中英文间空格、装饰性特殊符号但保留代码时。
+metadata:
+  display_name: 缩印
+  display_description: 将 Word 文档排成宋体 5 磅、100% 缩放、固定 9 磅行距、3 栏、左对齐无缩进的缩印版式，并清理代码之外的多余空格与装饰符号。
 ---
 
 # 缩印（suoyin）
 
-把 Word 文档排成高密度缩印版式，并清理代码之外的多余空白和装饰符号。
+把 Word 文档排成高密度缩印版式，并清理代码之外的多余空白和装饰符号。本技能遵循 Agent Skills 文件夹规范，不依赖任何特定智能体平台；只要宿主能读写文件并执行 Python，就可以使用。
 
 ## 固定版式（必须全部满足）
 
@@ -48,12 +50,15 @@ whenToUse: 用户提到“缩印”、要求把 Word 文档排成宋体 5 磅/�
 
 ## 执行
 
-使用 `load_workspace_dependencies` 返回的 Python（其中带 `lxml`）。脚本在本技能的 `scripts/suoyin.py`。
+脚本位于技能目录的 `scripts/suoyin.py`（相对路径按宿主提供的技能目录解析）。只需要 **Python 3.10+ 标准库**，不需要安装第三方包。
 
 ```text
-<python> -X utf8 "<本技能目录>/scripts/suoyin.py" "<input.docx>" -o "<output.docx>" [--overwrite] [--report "<report.json>"]
+python3 "<技能目录>/scripts/suoyin.py" "<input.docx>" -o "<output.docx>" [--overwrite] [--report "<report.json>"]
 ```
 
+- Windows 或只提供 `python` 的环境，把 `python3` 换成 `python`；也可使用 `py -3`。
+- 先确认输入文件存在，再运行脚本；不要修改或覆盖原文件，除非用户明确同意。
+- 如果宿主禁止执行命令或没有 Python，使用该宿主自带的等价 `.docx`/OOXML 编辑能力按本文件规则处理，并在交付时说明未能运行脚本；不要用纯文本改写冒充 Word 排版。
 - 默认输出为 `<原名>_缩印.docx`，不覆盖原文件；只有明确允许覆盖时才加 `--overwrite`。
 - 默认会做版式 + 文本清理；`--no-clean` 只改版式。
 - 脚本会在 Word 设置里写入 `suoyinCleanVersion` 标记，防止对已经清理过的文件重复清理而误伤已变为宋体 5 磅的内联代码。确需重新清理时使用 `--force-clean`，并先确认代码有样式/反引号等持久标记。

@@ -28,7 +28,7 @@
 
 | 宿主 | 放置位置 | 说明 |
 |---|---|---|
-| OpenAI Codex | 项目：`<repo>/.agents/skills/suoyin/`；用户：`~/.agents/skills/suoyin/` | 部分 Codex CLI 版本也读取 `~/.codex/skills/suoyin/`；以本机 `/skills` 或官方文档为准。 |
+| OpenAI Codex | 项目：`<repo>/.agents/skills/suoyin/`；用户：`~/.agents/skills/suoyin/` | 部分 Codex CLI/版本也读取 `.codex/skills/suoyin/` 或 `~/.codex/skills/suoyin/`；以本机 `/skills` 或官方文档为准。 |
 | WorkBuddy | 项目：`.codebuddy/skills/suoyin/`；用户：`~/.codebuddy/skills/suoyin/` | 可在 Settings → Skills 中查看、导入和管理；旧版 WorkBuddy Code 的路径可能是 `.workbuddycode/Skills/`。 |
 | 豆包开放平台 | 按平台规范上传/发布技能包 | 技能根目录包含 `SKILL.md`，目录名与 `name`（`suoyin`）一致；展示信息已写入 `metadata`。 |
 | DeepSeek Harness（DSH） | 用户：`~/.dsh/skills/suoyin/`；项目：`<project>/.dsh/skills/suoyin/` | 重启或刷新会话后，技能目录会出现 `suoyin`。 |
